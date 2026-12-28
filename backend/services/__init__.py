@@ -1,1 +1,1 @@
-# Service layer for Cloudinary, Hugging Face, Gemini, prediction orchestration
+# Local model and field data services.

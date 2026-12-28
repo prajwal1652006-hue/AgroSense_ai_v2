@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import logging
 import os
 import sqlite3
 import secrets
 import sys
-from datetime import datetime
+from threading import Lock
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
 
@@ -24,8 +25,7 @@ if str(BASE_DIR) not in sys.path:
 load_dotenv(BASE_DIR / ".env", override=True)
 
 from models.disease_predictions import list_predictions_for_plant
-from services.prediction_service import run_crop_prediction
-from utils.errors import PredictionPipelineError
+from services.disease_model_service import MODEL_PATH as DISEASE_MODEL_PATH, CLASS_NAMES_PATH, DiseaseModelError, predict_disease
 
 DB_PATH = BASE_DIR / "agrosense.db"
 
@@ -33,34 +33,25 @@ app = Flask(__name__)
 CORS(app)
 
 
-def _log_gemini_startup() -> None:
-    from config.settings import Config
-
-    if Config.gemini_ready():
-        app.logger.info("Gemini enabled (GEMINI_MODEL=%s)", Config.gemini_model_id())
-    else:
-        app.logger.warning(
-            "Gemini: GEMINI_API_KEY / GOOGLE_API_KEY not set — disease insights and Hugging Face→Gemini "
-            "fallback require a key in backend/.env. GET /health/gemini will report not configured."
-        )
-
-
-_log_gemini_startup()
-_hf_log = logging.getLogger("services.huggingface_service")
-if not _hf_log.handlers:
-    _hf_handler = logging.StreamHandler(sys.stderr)
-    _hf_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
-    _hf_log.addHandler(_hf_handler)
-_hf_log.setLevel(logging.INFO)
-_hf_log.propagate = False
 MYSQL_READY = False
+
 MYSQL_INIT_ERROR = ""
+MYSQL_INIT_ATTEMPTED = False
+MYSQL_INIT_LOCK = Lock()
 
 
-def get_db() -> sqlite3.Connection:
+@contextmanager
+def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -93,6 +84,11 @@ def init_db() -> None:
             )
             """
         )
+
+
+# Flask is launched by both `python app.py` and import-based WSGI/dev-server
+# commands. Initialize the local schema at import so every startup path works.
+init_db()
 
 
 def get_mysql_connection():
@@ -158,6 +154,35 @@ def init_mysql() -> None:
             ensure_disease_predictions_table(cursor)
 
 
+def initialize_mysql_once() -> None:
+    """Initialize auth tables once in every server mode, without blocking core app routes."""
+    global MYSQL_READY, MYSQL_INIT_ERROR, MYSQL_INIT_ATTEMPTED
+    with MYSQL_INIT_LOCK:
+        if MYSQL_INIT_ATTEMPTED:
+            return
+        MYSQL_INIT_ATTEMPTED = True
+        try:
+            init_mysql()
+            MYSQL_READY = True
+            MYSQL_INIT_ERROR = ""
+            app.logger.info("MySQL auth storage initialized.")
+        except Exception as exc:
+            MYSQL_READY = False
+            # Keep connection details and credentials out of browser responses and logs.
+            MYSQL_INIT_ERROR = (
+                f"MySQL initialization failed ({type(exc).__name__}). "
+                "Check backend/.env MySQL settings and server availability."
+            )
+            app.logger.error(MYSQL_INIT_ERROR)
+
+
+@app.before_request
+def initialize_runtime_services() -> None:
+    # WSGI servers import this module instead of executing the __main__ block.
+    # Attempt MySQL initialization on the first request in either launch mode.
+    initialize_mysql_once()
+
+
 def _get_bearer_token() -> str | None:
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
@@ -205,7 +230,8 @@ def auth_signup() -> tuple:
     except pymysql.err.IntegrityError:
         return jsonify({"error": "Email is already registered"}), 409
     except Exception as exc:
-        return jsonify({"error": f"MySQL signup failed: {exc}"}), 500
+        app.logger.error("MySQL signup failed (%s).", type(exc).__name__)
+        return jsonify({"error": f"MySQL signup failed ({type(exc).__name__}). Check server logs."}), 500
 
 
 @app.route("/auth/login", methods=["POST"])
@@ -243,7 +269,8 @@ def auth_login() -> tuple:
                     200,
                 )
     except Exception as exc:
-        return jsonify({"error": f"MySQL login failed: {exc}"}), 500
+        app.logger.error("MySQL login failed (%s).", type(exc).__name__)
+        return jsonify({"error": f"MySQL login failed ({type(exc).__name__}). Check server logs."}), 500
 
 
 @app.route("/auth/me", methods=["GET"])
@@ -275,7 +302,8 @@ def auth_me() -> tuple:
                     200,
                 )
     except Exception as exc:
-        return jsonify({"error": f"MySQL session check failed: {exc}"}), 500
+        app.logger.error("MySQL session check failed (%s).", type(exc).__name__)
+        return jsonify({"error": f"MySQL session check failed ({type(exc).__name__}). Check server logs."}), 500
 
 
 @app.route("/auth/logout", methods=["POST"])
@@ -293,7 +321,8 @@ def auth_logout() -> tuple:
                 cursor.execute("DELETE FROM sessions WHERE token = %s", (token,))
         return jsonify({"ok": True}), 200
     except Exception as exc:
-        return jsonify({"error": f"MySQL logout failed: {exc}"}), 500
+        app.logger.error("MySQL logout failed (%s).", type(exc).__name__)
+        return jsonify({"error": f"MySQL logout failed ({type(exc).__name__}). Check server logs."}), 500
 
 
 def calculate_risk(temperature: float, humidity: float, soil_moisture: float) -> float:
@@ -452,257 +481,48 @@ def fetch_weather(lat: float, lon: float) -> dict:
     raise RuntimeError(last_err)
 
 
-@app.route("/config/cloudinary", methods=["GET"])
-def cloudinary_public_config():
-    """Public values for browser unsigned upload (cloud name + preset are not API secrets)."""
-    from config.settings import Config
-
-    cloud = Config.cloudinary_cloud_name()
-    preset = Config.cloudinary_upload_preset()
-    if not cloud or not preset:
-        return jsonify({"configured": False}), 200
-    return (
-        jsonify(
-            {
-                "configured": True,
-                "cloud_name": cloud,
-                "upload_preset": preset,
-            }
-        ),
-        200,
-    )
-
-
-@app.route("/health/hf", methods=["GET"])
-def health_hf():
-    """Quick probe of Hugging Face router inference (tiny JPEG). Helps verify HF_API_KEY permissions."""
-    import io
-
-    from PIL import Image
-
-    from config.settings import Config
-
-    if not Config.hf_ready():
-        return (
-            jsonify(
-                {
-                    "configured": False,
-                    "ok": False,
-                    "hint": "Set HF_API_KEY, HUGGINGFACEHUB_API_TOKEN, or HF_TOKEN in backend/.env",
-                }
-            ),
-            200,
-        )
-
-    im = Image.new("RGB", (32, 32), color=(20, 120, 40))
-    buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=75)
-    raw = buf.getvalue()
-    url = Config.hf_classification_post_url()
-    try:
-        r = requests.post(
-            url,
-            headers={
-                "Authorization": f"Bearer {Config.hf_api_key()}",
-                "Connection": "close",
-            },
-            data=raw,
-            timeout=(20, 60),
-        )
-    except requests.RequestException as exc:
-        return (
-            jsonify(
-                {
-                    "configured": True,
-                    "ok": False,
-                    "url": url,
-                    "error": str(exc)[:300],
-                    "hint": "Network error talking to Hugging Face router.",
-                }
-            ),
-            200,
-        )
-
-    preview = (r.text or "")[:800]
-    payload = {
-        "configured": True,
-        "ok": r.status_code == 200,
-        "status_code": r.status_code,
-        "url": url,
-        "body_preview": preview,
-    }
-    if r.status_code == 403:
-        payload["hint"] = (
-            "Token cannot call Inference Providers. "
-            "Use a fine-grained token with \"Make calls to Inference Providers\" at "
-            "https://huggingface.co/settings/tokens"
-        )
-    elif r.status_code == 401:
-        payload["hint"] = "Invalid or expired token; create a new key and update backend/.env."
-    elif r.status_code == 410:
-        payload["hint"] = "Inference URL deprecated; set HF_INFERENCE_MODELS_BASE or update the app."
-    return jsonify(payload), 200
-
-
-@app.route("/health/gemini", methods=["GET"])
-def health_gemini():
-    """List Gemini models (generateContent) and run a tiny generate — verifies API key and model IDs."""
-    from services.gemini_service import gemini_health_probe
-
-    payload = gemini_health_probe()
-    return jsonify(payload), 200
-
-
-@app.route("/chat/gemini", methods=["POST"])
-def chat_gemini():
-    """Multimodal crop assistant: multipart ``image`` + form field ``message``."""
-    from config.settings import Config
-    from services.gemini_service import gemini_crop_chat
-
-    if not Config.gemini_ready():
-        return (
-            jsonify(
-                {
-                    "error": "Gemini is not configured. Set GEMINI_API_KEY in backend/.env.",
-                    "error_code": "GEMINI_AUTH",
-                }
-            ),
-            503,
-        )
-    message = (request.form.get("message") or "").strip()
-    image = request.files.get("image")
-    if not message:
-        return jsonify({"error": 'Form field "message" is required.'}), 400
-    if not image or not getattr(image, "filename", None):
-        return jsonify({"error": 'Multipart file field "image" is required.'}), 400
-    image.stream.seek(0)
-    raw = image.read()
-    if not raw:
-        return jsonify({"error": "Empty image file."}), 400
-    try:
-        reply = gemini_crop_chat(message, raw)
-        return jsonify({"reply": reply}), 200
-    except PredictionPipelineError as exc:
-        payload: dict = {"error": exc.message}
-        if exc.error_code:
-            payload["error_code"] = exc.error_code
-        if exc.details:
-            payload["details"] = exc.details[:2000]
-        return jsonify(payload), exc.status_code
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
-
-
-@app.route("/prognosis", methods=["POST"])
-def prognosis():
-    """
-    Two plant photos (current + older) plus humidity (%), temperature (°C), NDVI (-1..1).
-    Returns risk assessment and precautions (Gemini). Does not require MySQL.
-    """
-    from config.settings import Config
-    from services.prognosis_service import parse_observation_floats, run_prognosis
-
-    if not Config.gemini_ready():
-        return (
-            jsonify(
-                {
-                    "error": "Gemini is not configured. Set GEMINI_API_KEY in backend/.env.",
-                    "error_code": "GEMINI_AUTH",
-                }
-            ),
-            503,
-        )
-
-    cur = request.files.get("image_current")
-    prev = request.files.get("image_previous")
-    if not cur or not getattr(cur, "filename", None):
-        return jsonify({"error": 'Multipart file field "image_current" is required.'}), 400
-    if not prev or not getattr(prev, "filename", None):
-        return jsonify({"error": 'Multipart file field "image_previous" is required.'}), 400
-
-    cur.stream.seek(0)
-    prev.stream.seek(0)
-    b_cur = cur.read()
-    b_prev = prev.read()
-    if not b_cur or not b_prev:
-        return jsonify({"error": "One or both image files are empty."}), 400
-
-    plant_id = (request.form.get("plant_id") or "default").strip()[:64] or "default"
-    try:
-        h, t, n = parse_observation_floats(
-            request.form.get("humidity", ""),
-            request.form.get("temperature", ""),
-            request.form.get("ndvi", ""),
-        )
-    except PredictionPipelineError as exc:
-        return jsonify({"error": exc.message}), exc.status_code
-
-    try:
-        payload = run_prognosis(b_cur, b_prev, humidity=h, temperature=t, ndvi=n, plant_id=plant_id)
-        return jsonify(payload), 200
-    except PredictionPipelineError as exc:
-        out: dict = {"error": exc.message}
-        if exc.error_code:
-            out["error_code"] = exc.error_code
-        if exc.details:
-            out["details"] = exc.details[:2000]
-        return jsonify(out), exc.status_code
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
+@app.route("/health/disease-model", methods=["GET"])
+@app.route("/health/leaf-model", methods=["GET"])
+def health_disease_model() -> tuple:
+    available = DISEASE_MODEL_PATH.is_file() and CLASS_NAMES_PATH.is_file()
+    return jsonify({"available": available, "model": "disease_model.keras", "class_names": "class_names.json", "error": None if available else "Disease model artifacts are missing"}), (200 if available else 503)
 
 
 @app.route("/predict", methods=["POST"])
 def predict() -> tuple:
-    if not MYSQL_READY:
-        return (
-            jsonify(
-                {
-                    "error": MYSQL_INIT_ERROR
-                    or "MySQL is required for the disease-detection pipeline. Check backend/.env and restart.",
-                }
-            ),
-            503,
-        )
+    """Classify current and optional previous leaf photos locally and save the current result to History."""
     try:
-        plant_id = request.form.get("plant_id") or "default"
-        image = request.files.get("image")
-        client_image_url = (request.form.get("image_url") or "").strip() or None
-        result = run_crop_prediction(image, plant_id, client_image_url=client_image_url)
-        treatment = (result.get("insights") or {}).get("treatment", "")
-        created_at = datetime.utcnow().isoformat()
+        current_upload = request.files.get("image_current") or request.files.get("current_image") or request.files.get("image")
+        previous_upload = request.files.get("image_previous") or request.files.get("previous_image")
+        current = predict_disease(current_upload)
+        previous = predict_disease(previous_upload) if previous_upload and previous_upload.filename else None
+        changes = []
+        if previous:
+            if previous["crop"] != current["crop"]:
+                changes.append(f"Crop prediction changed from {previous['crop']} to {current['crop']}.")
+            if previous["disease"] != current["disease"]:
+                changes.append(f"Disease prediction changed from {previous['disease']} to {current['disease']}.")
+            else:
+                changes.append(f"Disease prediction remained {current['disease']}.")
+            confidence_change = current["confidence"] - previous["confidence"]
+            changes.append(f"Confidence changed by {confidence_change * 100:+.1f} percentage points.")
+
         with get_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO predictions (disease, confidence, treatment, image_url, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (result["disease"], result["confidence"], treatment, result.get("image_url", ""), created_at),
+            cursor = conn.execute(
+                "INSERT INTO predictions (disease, confidence, treatment, image_url, created_at) VALUES (?, ?, ?, ?, ?)",
+                (f"{current['crop']} / {current['disease']}", current["confidence"], "", "", datetime.now(UTC).isoformat(timespec="seconds")),
             )
-        return (
-            jsonify(
-                {
-                    "disease": result["disease"],
-                    "confidence": result["confidence"],
-                    "treatment": treatment,
-                    "severity": result.get("severity"),
-                    "insights": result.get("insights"),
-                    "trend": result.get("trend"),
-                    "comparison_analysis": result.get("comparison_analysis"),
-                    "image_url": result.get("image_url", ""),
-                    "plant_id": result.get("plant_id"),
-                }
-            ),
-            200,
-        )
-    except PredictionPipelineError as exc:
-        payload: dict = {"error": exc.message}
-        if exc.error_code:
-            payload["error_code"] = exc.error_code
-        if exc.details:
-            payload["details"] = exc.details[:4000]
-        return jsonify(payload), exc.status_code
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
+            history_id = cursor.lastrowid
+
+        return jsonify({"current": current, "previous": previous, "changes": changes, "history_id": history_id}), 200
+    except DiseaseModelError as exc:
+        return jsonify({"error": exc.message, "error_code": exc.error_code}), exc.status_code
+    except sqlite3.Error:
+        app.logger.exception("Could not save leaf detection to local History")
+        return jsonify({"error": "Detection completed but could not be saved to History.", "error_code": "HISTORY_SAVE_FAILED"}), 500
+    except Exception:
+        app.logger.exception("Unexpected local disease-classification failure")
+        return jsonify({"error": "Local disease classification failed.", "error_code": "INFERENCE_FAILED"}), 500
 
 
 def _history_payload() -> tuple:
@@ -928,14 +748,5 @@ def data() -> tuple:
 
 if __name__ == "__main__":
     init_db()
-    try:
-        init_mysql()
-        MYSQL_READY = True
-        MYSQL_INIT_ERROR = ""
-    except Exception as exc:
-        MYSQL_READY = False
-        MYSQL_INIT_ERROR = (
-            f"MySQL init failed: {exc}. Set MYSQL_* values in backend/.env with valid credentials."
-        )
-        print(MYSQL_INIT_ERROR)
+    initialize_mysql_once()
     app.run(host="0.0.0.0", port=5000, debug=True)
