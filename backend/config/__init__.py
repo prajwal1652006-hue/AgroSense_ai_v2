@@ -6,5 +6,5 @@ __all__ = ["Config"]
 
 
 def __getattr__(name: str):
-    """Delegate unknown attributes to Config (e.g. config.CLOUDINARY_CLOUD_NAME)."""
+    """Delegate settings access to Config."""
     return getattr(Config, name)

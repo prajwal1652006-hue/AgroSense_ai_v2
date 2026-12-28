@@ -1,87 +1,20 @@
 import { useState } from "react";
 import { getApiBase } from "@/lib/api-base";
 
-/** Matches backend HF_UNAVAILABLE — stable UX when Hugging Face / network fails. */
-const HF_SERVICE_UX_MESSAGE =
-  "AI analysis service is temporarily unavailable. Please try again.";
+const DETECTION_ERROR_MESSAGE = "Leaf detection failed. Check the backend error and try again.";
 
-export interface InsightBlock {
-  causes?: string;
-  treatment?: string;
-  prevention?: string;
-  fertilizers?: string;
-  recovery_time?: string;
-  validation_note?: string;
+export interface LeafClassResult {
+  class_name: string;
+  crop: string;
+  disease: string;
+  confidence: number;
+  not_sure: boolean;
 }
 
 export interface PredictionResult {
-  disease: string;
-  confidence: number;
-  treatment: string;
-  image_url?: string;
-  severity?: string;
-  insights?: InsightBlock;
-  trend?: string;
-  comparison_analysis?: string;
-  plant_id?: string;
-}
-
-export interface PrognosisInputs {
-  humidity: number;
-  temperature: number;
-  ndvi: number;
-  plant_id: string;
-}
-
-export interface PrognosisResult {
-  risk_level: "low" | "moderate" | "high";
-  disease_outbreak_likely: boolean;
-  summary: string;
-  visual_changes: string;
-  env_interpretation: string;
-  precautions: string[];
-  watch_signs: string[];
-  inputs: PrognosisInputs;
-}
-
-export async function submitPrognosis(params: {
-  imageCurrent: File;
-  imagePrevious: File;
-  humidity: number;
-  temperature: number;
-  ndvi: number;
-  plantId?: string;
-}): Promise<PrognosisResult> {
-  const fd = new FormData();
-  fd.append("image_current", params.imageCurrent, params.imageCurrent.name);
-  fd.append("image_previous", params.imagePrevious, params.imagePrevious.name);
-  fd.append("humidity", String(params.humidity));
-  fd.append("temperature", String(params.temperature));
-  fd.append("ndvi", String(params.ndvi));
-  if (params.plantId?.trim()) fd.append("plant_id", params.plantId.trim());
-
-  const res = await fetch(`${getApiBase()}/prognosis`, { method: "POST", body: fd });
-  const rawText = await res.text();
-  let data = {} as { error?: string; error_code?: string; details?: string } & Partial<PrognosisResult>;
-  try {
-    if (rawText) data = JSON.parse(rawText) as typeof data;
-  } catch {
-    throw new Error("Invalid server response. Please try again.");
-  }
-  if (!res.ok) {
-    const code = typeof data.error_code === "string" ? data.error_code : "";
-    const base = typeof data.error === "string" ? data.error : "Prognosis failed.";
-    if (code === "GEMINI_AUTH")
-      throw new Error("Gemini is not configured. Set GEMINI_API_KEY in backend/.env.");
-    if (code === "GEMINI_MODEL") throw new Error(base);
-    throw new Error(base);
-  }
-
-  const risk = data.risk_level;
-  if (risk !== "low" && risk !== "moderate" && risk !== "high") {
-    (data as PrognosisResult).risk_level = "moderate";
-  }
-  return data as PrognosisResult;
+  current: LeafClassResult;
+  previous: LeafClassResult | null;
+  changes: string[];
 }
 
 export function usePredict() {
@@ -89,64 +22,35 @@ export function usePredict() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const predict = async (file: File, plantId?: string) => {
+  const predict = async (currentFile: File, previousFile?: File | null) => {
     setIsLoading(true);
     setError(null);
     setResult(null);
     try {
       const formData = new FormData();
-      formData.append("image", file);
-      if (plantId?.trim()) formData.append("plant_id", plantId.trim());
+      formData.append("image_current", currentFile, currentFile.name);
+      if (previousFile) formData.append("image_previous", previousFile, previousFile.name);
 
-      const res = await fetch(`${getApiBase()}/predict`, {
-        method: "POST",
-        body: formData,
-      });
-      const rawText = await res.text();
-      let data = {} as {
-        error?: string;
-        error_code?: string;
-      } & PredictionResult;
+      const response = await fetch(`${getApiBase()}/predict`, { method: "POST", body: formData });
+      const rawText = await response.text();
+      let data: Partial<PredictionResult> & { error?: string } = {};
       try {
         if (rawText) data = JSON.parse(rawText) as typeof data;
       } catch {
-        if (!res.ok) throw new Error(HF_SERVICE_UX_MESSAGE);
-        throw new Error("Invalid server response. Please try again.");
+        throw new Error(response.ok ? "Invalid server response." : DETECTION_ERROR_MESSAGE);
       }
-      if (!res.ok) {
-        const code = typeof data.error_code === "string" ? data.error_code : "";
-        if (import.meta.env.DEV && code === "CLOUDINARY_CONFIG") {
-          console.warn("[Agrosense] Check backend/.env: CLOUDINARY_CLOUD_NAME, API_KEY, API_SECRET.");
-        }
-        if (import.meta.env.DEV && code === "HF_UNAVAILABLE") {
-          console.warn("[Agrosense] Hugging Face inference failed — see backend logs for status/body.");
-        }
-        if (import.meta.env.DEV && code === "HF_AUTH") {
-          console.warn("[Agrosense] Hugging Face token/permisson or endpoint issue — check backend error text.");
-        }
-        if (import.meta.env.DEV && (code === "GEMINI_MODEL" || code === "GEMINI_AUTH")) {
-          console.warn("[Agrosense] Gemini issue — call GET /health/gemini and verify GEMINI_MODEL / GEMINI_API_KEY.");
-        }
-        const serverMsg = typeof data.error === "string" ? data.error : "Prediction failed";
-        const msg =
-          code === "CLOUDINARY_CONFIG"
-            ? "Image upload configuration is missing. Check Cloudinary env setup."
-            : code === "HF_UNAVAILABLE"
-              ? HF_SERVICE_UX_MESSAGE
-              : code === "GEMINI_AUTH"
-                ? "Google Gemini API key is invalid or not allowed. Check GEMINI_API_KEY in backend/.env."
-                : code === "GEMINI_MODEL"
-                  ? "Gemini model failed for this API. Open GET /health/gemini, set GEMINI_MODEL in backend/.env to a id from models_preview (e.g. gemini-2.5-flash), and check the response details field."
-                  : serverMsg;
-        throw new Error(msg);
+      if (!response.ok) throw new Error(data.error || `Leaf detection failed (${response.status}).`);
+      const valid = (item: LeafClassResult | null | undefined) => item &&
+        typeof item.crop === "string" && typeof item.disease === "string" &&
+        typeof item.confidence === "number" && typeof item.not_sure === "boolean";
+      if (!valid(data.current) || (data.previous !== null && data.previous !== undefined && !valid(data.previous)) || !Array.isArray(data.changes)) {
+        throw new Error("Backend returned an incomplete leaf classification.");
       }
-      setResult(data);
-      return data;
+      const parsed = data as PredictionResult;
+      setResult(parsed);
+      return parsed;
     } catch (err: unknown) {
-      const message =
-        err instanceof Error
-          ? err.message
-          : HF_SERVICE_UX_MESSAGE;
+      const message = err instanceof Error ? err.message : DETECTION_ERROR_MESSAGE;
       setError(message);
       throw err instanceof Error ? err : new Error(message);
     } finally {
@@ -185,8 +89,8 @@ export function useHistory() {
       if (!res.ok) throw new Error("Failed to fetch history");
       const data = await res.json();
       setHistory(data);
-    } catch (err: any) {
-      setError(err.message || "Something went wrong");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
       setIsLoading(false);
     }
@@ -199,8 +103,8 @@ export function useHistory() {
       const res = await fetch(`${getApiBase()}/history`, { method: "DELETE" });
       if (!res.ok) throw new Error("Failed to clear history");
       setHistory([]);
-    } catch (err: any) {
-      setError(err.message || "Something went wrong");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Something went wrong");
       throw err;
     } finally {
       setIsClearing(false);
@@ -288,10 +192,11 @@ export function useAgriData() {
         const msg = typeof payload.error === "string" ? payload.error : `Request failed (${res.status})`;
         throw new Error(msg);
       }
-      setData(payload);
-      return payload as AgriDataResponse;
-    } catch (err: any) {
-      setError(err.message || "Something went wrong");
+      const parsed = payload as unknown as AgriDataResponse;
+      setData(parsed);
+      return parsed;
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Something went wrong");
       throw err;
     } finally {
       setIsLoading(false);

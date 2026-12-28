@@ -3,8 +3,7 @@ import { useEffect, useState } from "react";
 export function useTheme() {
   const [isDark, setIsDark] = useState(() => {
     if (typeof window !== "undefined") {
-      return document.documentElement.classList.contains("dark") ||
-        window.matchMedia("(prefers-color-scheme: dark)").matches;
+      return document.documentElement.classList.contains("dark");
     }
     return false;
   });

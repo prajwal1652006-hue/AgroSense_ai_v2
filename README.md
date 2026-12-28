@@ -1,195 +1,138 @@
 # AgroSense AI
 
-AI-assisted crop monitoring: disease signals from images, **two-photo disease outlook** (current vs. earlier canopy), field weather insights, and explainable risk summaries tied to your location.
+AgroSense AI is a plant leaf classification and field monitoring app. It runs a local image model for disease predictions, records detections in local History, and shows weather-based field conditions. Account sign-in is available when MySQL is configured.
 
-**Repository:** [AgroSense_ai_v2](https://github.com/prajwal1652006-hue/AgroSense_ai_v2)
+## Features
 
----
+- **Detect:** classify one current leaf photo and optionally compare it with a previous photo.
+- **Field monitor:** search for a place or use browser location to view current conditions, charts, and Insights.
+- **History:** review and clear recent local detections.
+- **Accounts:** sign up and sign in through the Flask API when MySQL is available.
+- **Light and dark themes.**
 
-## Problem statement
+## Screenshots
 
-Smallholders and agronomists often notice stress or disease **too late**—after visible damage spreads. Decisions are also split across **disconnected data**: casual photos, weather memory, and ad-hoc advice. There is no single place to (1) compare **how the crop looked days ago** versus **today**, (2) combine that with **humidity, temperature, and vegetation proxy (NDVI)**, and (3) get **actionable precautions** without deploying a full agronomy lab.
+Screenshots show screens that are currently in the app.
 
-## Solution (brief)
-
-AgroSense ties together:
-
-| Area | What it does |
-|------|----------------|
-| **Detect** | Upload **current** and **older** (1–3 days) photos + env inputs; **Gemini** compares images and text-grounded prognosis for outbreak likelihood, precautions, and watch signs. Optional **Gemini chat** after a run. |
-| **Insights** | **Open‑Meteo** by latitude/longitude: live **temperature & humidity**, 7‑day series, heuristic **AI summary** and **feature-importance-style** bars (estimated from trends, not a separate ML explainer). |
-| **History / predict** | **SQLite** history UI; **MySQL** + **Hugging Face** image classifier for classic single-image **predict** pipeline where configured. |
-| **Auth** | Optional **MySQL**-backed signup/login when database is configured. |
-
----
+| Screen | Preview |
+|---|---|
+| Detect | ![Detect screen](docs/screenshots/detect.png) |
+| Field monitor | ![Field monitor screen](docs/screenshots/field-monitor.png) |
+| History | ![History screen](docs/screenshots/history.png) |
+| Login | ![Login screen](docs/screenshots/login.png) |
 
 ## Tech stack
 
-| Layer | Technologies |
-|--------|----------------|
-| **Frontend** | React 18, TypeScript, Vite 5, Tailwind CSS, shadcn/ui, React Router, TanStack Query, Recharts, Framer Motion, Lucide icons |
-| **Backend** | Python 3.10+, Flask, Flask-CORS, PyMySQL, requests, Pillow |
-| **AI / ML** | Google **Gemini** (vision + chat + prognosis JSON), **Hugging Face Inference** (crop disease classification), optional **Cloudinary** for image URLs |
-| **Data & weather** | **Open‑Meteo** (forecast + current conditions), **Nominatim** (reverse geocode for place labels) |
-| **Storage** | **SQLite** (`agrosense.db`) for local snapshots/history flows; **MySQL** for auth + predictions table when enabled |
+- Frontend: React, TypeScript, Vite, Tailwind CSS, shadcn/ui, Recharts.
+- Backend: Python, Flask, Flask-CORS.
+- Classification: TensorFlow/Keras and a local `.keras` model.
+- Storage: SQLite for History and field snapshots; MySQL for account authentication.
+- Field data: Open-Meteo forecast and geocoding through Nominatim.
 
----
+## Model, training, and results
 
-## Architecture
+Detect loads `backend/disease_model.keras` and maps its 38 softmax outputs with `backend/class_names.json`. The supplied class order is alphabetical, matching the training script. Each image is decoded as RGB, resized to 224 × 224, and passed as pixel values from 0 to 255; the model contains its own rescaling layer. The app shows the top class, crop, confidence, and **Not sure** below 70% confidence. For two photos, it compares the predicted crop, disease, and confidence. It does not estimate severity.
 
-High-level request flow (browser uses the same host as the app on **port 5000** for the API unless `VITE_API_BASE` is set):
+The training script, `backend/train_disease_model.py`, uses an ImageNet MobileNetV2 backbone, data augmentation, and a sorted 70/15/15 PlantVillage split. It includes a classifier-head stage followed by two low-learning-rate fine-tuning stages. Those fine-tuning stages were added to the script but were not run to produce the supplied replacement model.
 
-```mermaid
-flowchart TB
-  subgraph client["Browser (Vite + React)"]
-    UI[Landing / Detect / Insights / History / Auth]
-  end
+The final model file has SHA-256 prefix `63c81898ff`. The supplied evaluation reports **95.9% overall accuracy on all 8,146 PlantVillage test images**. The table lists the reported class test accuracy and number of test images. These supplied evaluation results were not independently recalculated in this review. The model has not been verified on field photos.
 
-  subgraph api["Flask API :5000"]
-    Routes["Routes: /predict /prognosis /data /weather/current /history /chat/gemini /auth/* …"]
-    Services["Services: prediction, prognosis, Gemini, HF, weather helpers"]
-  end
+### Supported crops and diseases
 
-  subgraph external["External services"]
-    HF["Hugging Face Inference"]
-    GEM["Google Gemini"]
-    OM["Open-Meteo"]
-    NOM["Nominatim OSM"]
-    CLD["Cloudinary (optional)"]
-  end
+| Crop | Disease or condition | Test accuracy | Test images |
+|---|---|---:|---:|
+| Apple | Apple scab | 97.7% | 88 |
+| Apple | Black rot | 98.9% | 94 |
+| Apple | Cedar apple rust | 97.8% | 46 |
+| Apple | Healthy | 98.8% | 254 |
+| Blueberry | Healthy | 99.6% | 224 |
+| Cherry (including sour) | Powdery mildew | 98.1% | 157 |
+| Cherry (including sour) | Healthy | 99.3% | 138 |
+| Corn (maize) | Cercospora leaf spot / gray leaf spot | 88.9% | 81 |
+| Corn (maize) | Common rust | 100.0% | 181 |
+| Corn (maize) | Northern leaf blight | 86.4% | 140 |
+| Corn (maize) | Healthy | 100.0% | 152 |
+| Grape | Black rot | 98.8% | 168 |
+| Grape | Esca (Black Measles) | 96.9% | 194 |
+| Grape | Leaf blight (Isariopsis Leaf Spot) | 99.4% | 180 |
+| Grape | Healthy | 100.0% | 68 |
+| Orange | Huanglongbing (Citrus greening) | 98.9% | 839 |
+| Peach | Bacterial spot | 99.4% | 327 |
+| Peach | Healthy | 93.1% | 58 |
+| Pepper, bell | Bacterial spot | 96.7% | 150 |
+| Pepper, bell | Healthy | 99.5% | 209 |
+| Potato | Early blight | 98.1% | 160 |
+| Potato | Late blight | 98.6% | 142 |
+| Potato | Healthy | 84.6% | 26 |
+| Raspberry | Healthy | 100.0% | 48 |
+| Soybean | Healthy | 99.6% | 765 |
+| Squash | Powdery mildew | 100.0% | 260 |
+| Strawberry | Leaf scorch | 99.4% | 178 |
+| Strawberry | Healthy | 98.4% | 63 |
+| Tomato | Bacterial spot | 99.1% | 317 |
+| Tomato | Early blight | 59.9% | 172 |
+| Tomato | Late blight | 88.1% | 303 |
+| Tomato | Leaf mold | 92.4% | 145 |
+| Tomato | Septoria leaf spot | 85.7% | 279 |
+| Tomato | Spider mites (two-spotted spider mite) | 83.1% | 242 |
+| Tomato | Target spot | 95.2% | 227 |
+| Tomato | Tomato yellow leaf curl virus | 97.0% | 803 |
+| Tomato | Tomato mosaic virus | 78.0% | 50 |
+| Tomato | Healthy | 100.0% | 218 |
 
-  subgraph data["Persistence"]
-    SQL["SQLite — agrosense.db"]
-    MY["MySQL — auth + predictions (optional)"]
-  end
+Smoke tests rerun through the local `/predict` API with the two saved sample photos: the healthy tomato photo returned **Tomato / healthy, 100.0%**; the diseased tomato photo returned **Grape / Leaf blight (Isariopsis Leaf Spot), 48.4%**, with the UI's **Not sure** indicator. The second sample was misclassified. These two photos are smoke checks, not the PlantVillage test set or evidence of field-photo performance.
 
-  UI -->|HTTP JSON / multipart| Routes
-  Routes --> Services
-  Services --> HF
-  Services --> GEM
-  Services --> OM
-  Services --> NOM
-  Services --> CLD
-  Services --> SQL
-  Services --> MY
+## Setup on Windows
+
+Requirements: Python 3.13, Node.js 18 or later, and the model files in `backend/`.
+
+1. Create and install the backend environment:
+
+   ```powershell
+   cd backend
+   py -3.13 -m venv .venv
+   .venv\Scripts\Activate.ps1
+   python -m pip install -r requirements.txt
+   python app.py
+   ```
+
+   Flask listens on `http://127.0.0.1:5000`. SQLite tables are initialized when the app starts.
+
+2. In a second terminal, start the frontend from the repository root:
+
+   ```powershell
+   npm ci
+   npm run dev
+   ```
+
+   Open the local URL printed by Vite. The frontend uses port 5000 on the same host for API requests by default. Set `VITE_API_BASE` in a root `.env.local` only if the API uses a different address.
+
+3. To enable sign-up and login, copy `backend/.env.example` to `backend/.env`, set the MySQL connection values, and make sure the MySQL server is running. Detection and History use SQLite and do not need MySQL.
+
+Field monitor weather and place search require an internet connection. Browser location requires location permission and a secure context; `localhost` qualifies.
+
+## Project structure
+
+```text
+backend/
+  app.py                         Flask routes, authentication, weather, History
+  class_names.json               Class labels for the disease model
+  disease_model.keras            Local 38-class classifier
+  services/disease_model_service.py
+  tests/                         Backend tests
+  train_disease_model.py         Training and fine-tuning script
+src/
+  pages/                         Detect, Field monitor, History, login, and other screens
+  hooks/                         API, authentication, and theme state
+  components/                    Shared layout and UI components
+docs/screenshots/                Current app screenshots used above
 ```
 
-**Detect / prognosis path (simplified):** two images + humidity, temperature, NDVI → backend builds multimodal prompt → **Gemini** returns structured outlook (risk, summary, precautions) → dashboard + optional chat using the same image context.
+## Limitations
 
-**Insights path:** geolocation or manual lat/lon → **Open‑Meteo** hourly + current → daily aggregates for charts; **live** temperature/humidity from `current` fields; client-side explainability heuristics for copy and bars.
-
----
-
-## Prerequisites
-
-- **Node.js** 18+ and **npm** (or Bun if you use the lockfile)
-- **Python** 3.10+
-- **Git**
-- **API keys** (as needed):
-  - `GEMINI_API_KEY` — prognosis, chat, HF fallback
-  - `HF_API_KEY` — single-image disease classification (`/predict`)
-  - `CLOUDINARY_*` — optional browser uploads
-  - **MySQL** — only if you use auth + MySQL-backed predictions (`mysql_setup.sql` / `.env.example`)
-
----
-
-## Setup on your machine
-
-### 1. Clone
-
-```bash
-git clone https://github.com/prajwal1652006-hue/AgroSense_ai_v2.git
-cd AgroSense_ai_v2
-```
-
-### 2. Backend
-
-```bash
-cd backend
-python -m venv .venv
-
-# Windows
-.venv\Scripts\activate
-# macOS / Linux
-# source .venv/bin/activate
-
-pip install -r requirements.txt
-```
-
-Create **`backend/.env`** from the template (do **not** commit real secrets):
-
-```bash
-copy .env.example .env   # Windows
-# cp .env.example .env    # macOS / Linux
-```
-
-Edit **`backend/.env`**: set at least `GEMINI_API_KEY` for prognosis/chat; set `HF_API_KEY` and MySQL vars if you use those features. See comments in **`backend/.env.example`**.
-
-Run the API:
-
-```bash
-python app.py
-```
-
-Default: **http://127.0.0.1:5000** (binds `0.0.0.0` for LAN testing).
-
-First run creates **`backend/agrosense.db`** locally (gitignored).
-
-### 3. Frontend
-
-From the **repository root** (parent of `backend`):
-
-```bash
-npm install
-```
-
-Optional: create **`Agrosense_ai/.env`** (or project root per your layout) if the UI is not served from the same host as the API:
-
-```env
-VITE_API_BASE=http://127.0.0.1:5000
-```
-
-Start the dev server:
-
-```bash
-npm run dev
-```
-
-Open the URL Vite prints (often **http://localhost:8080**; another port is chosen if 8080 is busy). The app calls the API on **same hostname, port 5000** unless `VITE_API_BASE` overrides it.
-
-### 4. Production build (optional)
-
-```bash
-npm run build
-npm run preview
-```
-
-Serve `dist/` behind any static host; set **`VITE_API_BASE`** at build time to your public API URL.
-
-### 5. MySQL (optional)
-
-If you use login/signup and MySQL-backed predictions:
-
-1. Create database and tables per **`backend/mysql_setup.sql`**.
-2. Set **`MYSQL_*`** in **`backend/.env`**.
-3. Restart Flask.
-
----
-
-## Health checks
-
-- **Gemini:** `GET http://127.0.0.1:5000/health/gemini`
-- **Hugging Face:** `GET http://127.0.0.1:5000/health/hf`
-
----
-
-## Security notes
-
-- Never commit **`backend/.env`** or real tokens. Use **`.env.example`** only as a template.
-- GitHub push protection may block commits that contain API keys—rotate any key that was ever pushed.
-
----
-
-## License
-
-Use and modify per your project policy; attribute third-party APIs (Google, Hugging Face, Open‑Meteo, OpenStreetMap) per their terms.
+- Predictions come from the supplied PlantVillage-trained classifier; performance on field photos has not been verified.
+- A confident output can still be wrong. The confidence value is not a measure of disease severity.
+- History stores the predicted crop/disease label, confidence, and timestamp. Uploaded leaf images are not retained.
+- Field monitor values are estimates based on weather data and heuristics. Estimated NDVI is not a satellite measurement, and soil moisture may use a proxy when the weather source omits it.
+- Sign-up and login require a reachable MySQL server. Local detection and History do not.
+- Weather and geocoding features depend on external services and an internet connection.

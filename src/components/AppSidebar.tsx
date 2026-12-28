@@ -1,4 +1,4 @@
-import { Home, Search, Clock, LogIn, LogOut, UserPlus, CloudSun } from "lucide-react";
+import { Home, Search, Clock, LogIn, LogOut, UserPlus, MapPin } from "lucide-react";
 import { useLocation } from "react-router-dom";
 import { NavLink } from "@/components/NavLink";
 import { useAuth } from "@/hooks/use-auth";
@@ -19,7 +19,7 @@ import {
 const mainNavItems = [
   { title: "Home", url: "/", icon: Home },
   { title: "Detect", url: "/detect", icon: Search },
-  { title: "Insights", url: "/insights", icon: CloudSun },
+  { title: "Field monitor", url: "/field", icon: MapPin },
   { title: "History", url: "/history", icon: Clock },
 ];
 

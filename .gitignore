@@ -28,6 +28,10 @@ venv/
 *.sqlite
 *.sqlite3
 
+# Experimental local model artifacts; keep the final disease_model.keras separate.
+backend/disease_model1min.keras
+backend/leaf_model.keras
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
